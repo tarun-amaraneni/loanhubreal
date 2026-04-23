@@ -4406,8 +4406,8 @@ from django.db.models import Sum
 from decimal import Decimal, InvalidOperation
 from .models import Loan, LoanRepayment
 import json
-
 EXPAND_SOURCE_TYPES = ['THRIFT FUNDS', 'WELFARE COLLECTIONS']
+
 def loan_repayment_list(request, loan_id):
     selected_loan = get_object_or_404(Loan, id=loan_id)
     loans = Loan.objects.filter(gen_no=selected_loan.gen_no).order_by('-id')
@@ -4593,31 +4593,50 @@ def loan_repayment_list(request, loan_id):
                     entries = []
 
                 for idx, entry in enumerate(entries):
-                    # Skip opening/seed entries
-                    if entry.get('type') == 'opening':
-                        continue
-
+                    entry_type     = entry.get('type', 'deposit')  # 'opening' or 'deposit'
                     breakdown      = entry.get('breakdown', {})
                     entry_date_str = entry.get('date', '')
+                    entry_amount   = entry.get('amount', '0')
 
                     if from_date and entry_date_str < from_date:
                         continue
                     if to_date and entry_date_str > to_date:
                         continue
 
+                    # For opening entries from Excel, breakdown may be empty.
+                    # Fall back to the top-level amount so the row shows a value.
+                    cash_val   = breakdown.get('cash',            '0')
+                    bank1_val  = breakdown.get('bank1',           '0')
+                    bank2_val  = breakdown.get('bank2',           '0')
+                    adj_val    = breakdown.get('adj',             '0')
+                    ob_val     = breakdown.get('opening_balance', '0')
+                    online_val = breakdown.get('online',          '0')
+
+                    # If breakdown is completely empty (Excel import), put the
+                    # full amount into opening_balance so it displays correctly.
+                    breakdown_total = (
+                        Decimal(cash_val)   + Decimal(bank1_val) +
+                        Decimal(bank2_val)  + Decimal(adj_val)   +
+                        Decimal(ob_val)     + Decimal(online_val)
+                    )
+                    if breakdown_total == 0 and Decimal(entry_amount) != 0:
+                        ob_val = entry_amount  # show the amount somewhere visible
+
                     source_rows.append({
                         'idx':             idx,
                         'loan_id':         loan.id,
                         'date':            entry_date_str,
-                        'amount':          entry.get('amount', '0'),
-                        'cash':            breakdown.get('cash',            '0'),
-                        'bank1':           breakdown.get('bank1',           '0'),
-                        'bank2':           breakdown.get('bank2',           '0'),
-                        'adj':             breakdown.get('adj',             '0'),
-                        'opening_balance': breakdown.get('opening_balance', '0'),
-                        'online':          breakdown.get('online',          '0'),
+                        'amount':          entry_amount,
+                        'cash':            cash_val,
+                        'bank1':           bank1_val,
+                        'bank2':           bank2_val,
+                        'adj':             adj_val,
+                        'opening_balance': ob_val,
+                        'online':          online_val,
                         'is_source':       True,
+                        'entry_type':      entry_type,   # ← NEW: pass to template
                     })
+
             except Exception:
                 pass
 
@@ -4634,7 +4653,6 @@ def loan_repayment_list(request, loan_id):
         'from_date':  from_date,
         'to_date':    to_date,
     })
-
 def loan_repayment_listd(request, loan_id):
     loan = get_object_or_404(Loan, id=loan_id)
     source = request.GET.get('source')
@@ -5546,7 +5564,6 @@ def submit_new_table(request):
 
     send_loan_email(user.Email)
     return JsonResponse({'status': 'success', 'message': 'New loan created'})
-
 import json
 from decimal import Decimal, InvalidOperation
 from django.shortcuts import render, get_object_or_404
@@ -5584,10 +5601,12 @@ def rpt_get_loan_type(obj):
     return rpt_normalize(getattr(obj, 'type_of_loan', ''))
 
 
-def _rpt_parse_source_entries(source_json):
+def _rpt_parse_source_entries(source_json, skip_opening=True):
     """
     Parse loan.source in both new dict format {"timeline": [...]}
-    and legacy plain-list format. Skips 'opening' type entries.
+    and legacy plain-list format.
+    skip_opening=True  → skips 'opening' type entries (for cash book / receipts list)
+    skip_opening=False → includes all entries (for per-loan detail view)
     """
     try:
         raw = source_json or '{}'
@@ -5602,8 +5621,9 @@ def _rpt_parse_source_entries(source_json):
         else:
             return []
 
-        # Skip opening/seed entries
-        return [e for e in entries if e.get('type') != 'opening']
+        if skip_opening:
+            return [e for e in entries if e.get('type') != 'opening']
+        return list(entries)
 
     except Exception:
         return []
@@ -5678,7 +5698,7 @@ def rpt_expand_receipts(receipts, selected_type):
     expanded = []
     for item in receipts:
         if isinstance(item, Loan) and getattr(item, 'source', None):
-            entries = _rpt_parse_source_entries(item.source)
+            entries = _rpt_parse_source_entries(item.source, skip_opening=True)
             if entries:
                 for entry in entries:
                     breakdown = entry.get('breakdown', {})
@@ -5687,17 +5707,17 @@ def rpt_expand_receipts(receipts, selected_type):
                         pass
 
                     row = ExpandedRow()
-                    row.loan             = item
-                    row.gen_no           = item.gen_no
-                    row.name             = item.name
-                    row.code             = item.code or str(item.id)
-                    row.type_of_loan     = item.type_of_loan
-                    row.cash             = breakdown.get('cash',             '0')
-                    row.bank1            = breakdown.get('bank1',            '0')
-                    row.bank2            = breakdown.get('bank2',            '0')
-                    row.adj              = breakdown.get('adj',              '0')
-                    row.opening_balance  = breakdown.get('opening_balance',  '0')
-                    row.amount           = entry.get('amount', '0')
+                    row.loan            = item
+                    row.gen_no          = item.gen_no
+                    row.name            = item.name
+                    row.code            = item.code or str(item.id)
+                    row.type_of_loan    = item.type_of_loan
+                    row.cash            = breakdown.get('cash',            '0')
+                    row.bank1           = breakdown.get('bank1',           '0')
+                    row.bank2           = breakdown.get('bank2',           '0')
+                    row.adj             = breakdown.get('adj',             '0')
+                    row.opening_balance = breakdown.get('opening_balance', '0')
+                    row.amount          = entry.get('amount', '0')
 
                     date_str = entry.get('date', '')
                     try:
@@ -5814,8 +5834,8 @@ def loan_transactions_view(request, loan_id):
     payments = []
 
     if is_deposit:
-        # Expand source JSON → individual receipt rows, skipping 'opening' entries
-        source_entries = _rpt_parse_source_entries(loan.source)
+        # Include ALL timeline entries (including 'opening' from Excel imports)
+        source_entries = _rpt_parse_source_entries(loan.source, skip_opening=False)
 
         for entry in source_entries:
             breakdown = entry.get('breakdown', {})
@@ -5914,7 +5934,6 @@ from openpyxl import load_workbook
 from .models import User, Loan, OtherCashTransaction
 from .services import safe_decimal
 
-
 # ---------------- UTILITY FUNCTIONS ----------------
 def clean(v):
     if v in [None, "", " "]:
@@ -5941,11 +5960,25 @@ def parse_headers(ws):
         for c in ws[1]
     ]
 
-def build_opening_source(balance, interest):
+def build_opening_source(balance, interest, cash=0, online=0, bank1=0, bank2=0, adj=0, opening_balance=None):
     """
     Build the unified source dict for an Excel import.
-    Always has opening_interest + a single 'opening' timeline entry.
+    Always has opening_interest + a single 'opening' timeline entry
+    with a fully populated breakdown.
+    If no breakdown fields supplied, full balance goes into opening_balance.
     """
+    cash_d   = safe_decimal(cash)
+    online_d = safe_decimal(online)
+    bank1_d  = safe_decimal(bank1)
+    bank2_d  = safe_decimal(bank2)
+    adj_d    = safe_decimal(adj)
+    ob_d     = safe_decimal(opening_balance if opening_balance is not None else balance)
+
+    # If all breakdown fields are zero, put full balance into opening_balance
+    breakdown_total = cash_d + online_d + bank1_d + bank2_d + adj_d + ob_d
+    if breakdown_total == 0:
+        ob_d = safe_decimal(balance)
+
     return json.dumps({
         "opening_interest": str(safe_decimal(interest)),
         "timeline": [
@@ -5953,7 +5986,14 @@ def build_opening_source(balance, interest):
                 "type":      "opening",
                 "date":      timezone.now().date().isoformat(),
                 "amount":    str(safe_decimal(balance)),
-                "breakdown": {}
+                "breakdown": {
+                    "cash":            str(cash_d),
+                    "online":          str(online_d),
+                    "bank1":           str(bank1_d),
+                    "bank2":           str(bank2_d),
+                    "adj":             str(adj_d),
+                    "opening_balance": str(ob_d),
+                }
             }
         ]
     })
@@ -5973,11 +6013,6 @@ def upload_excel(request):
         wb = load_workbook(file, data_only=True)
 
         # ===================== USERS =====================
-        # Columns : code | name | Mobile | Address
-        # Rules   :
-        #   - name is the ONLY mandatory field
-        #   - code present → use as-is (update if exists, create with that code if not)
-        #   - code missing → signal auto-generates on save
         if "Users" in wb.sheetnames:
             ws      = wb["Users"]
             headers = parse_headers(ws)
@@ -6032,14 +6067,6 @@ def upload_excel(request):
                     errors.append(f"Users row {r}: {e}")
 
         # ===================== LOANS =====================
-        # Columns : created_at | gen_no | name | code | type_of_loan | balance | interest
-        # Rules   :
-        #   - name is mandatory
-        #   - gen_no present  → use as-is on loan record
-        #   - gen_no missing  → look up user by name; create user if not found
-        #   - loan code present  → update_or_create by that code
-        #   - loan code missing  → create new (Loan.save() generates prefix code)
-        #   - source always stamped with unified opening timeline + opening_interest
         LOAN_TYPES = {"MTL LOAN", "FDL LOAN", "KVP/NSC LOAN"}
 
         if "Loans" in wb.sheetnames:
@@ -6057,6 +6084,14 @@ def upload_excel(request):
                 type_of_loan = clean(data.get("type_of_loan")).upper()
                 balance      = num(data.get("balance"))
                 interest     = num(data.get("interest"))
+
+                # Breakdown fields (optional columns in Excel)
+                cash        = num(data.get("cash"))
+                online      = num(data.get("online"))
+                bank1       = num(data.get("bank1"))
+                bank2       = num(data.get("bank2"))
+                adj         = num(data.get("adj"))
+                opening_bal = num(data.get("opening_balance"))
 
                 if not name:
                     errors.append(f"Loans row {r}: Name is required")
@@ -6089,7 +6124,7 @@ def upload_excel(request):
                         "opening_balance":  balance,
                         "interest":         interest,
                         "loan_status":      "Active",
-                        "source":           "-",        # overwritten below
+                        "source":           "-",
                         "is_opening_entry": True,
                     }
 
@@ -6101,8 +6136,12 @@ def upload_excel(request):
                         loan    = Loan.objects.create(**payload)
                         created = True
 
-                    # ── Stamp unified source: opening_interest + timeline ─────
-                    loan.source = build_opening_source(balance, interest)
+                    # ── Stamp unified source with full breakdown ──────────────
+                    loan.source = build_opening_source(
+                        balance, interest,
+                        cash=cash, online=online, bank1=bank1,
+                        bank2=bank2, adj=adj, opening_balance=opening_bal
+                    )
                     loan.save(update_fields=["source"])
                     # ─────────────────────────────────────────────────────────
 
@@ -6113,9 +6152,6 @@ def upload_excel(request):
                     errors.append(f"Loans row {r}: {e}")
 
         # ===================== DEPOSITS =====================
-        # Columns : created_at | gen_no | name | code | type_of_loan | balance | interest
-        # Same gen_no / code logic as Loans.
-        # source stamped with unified opening timeline + opening_interest (same structure).
         DEPOSIT_TYPES = {"FIXED DEPOSITS", "THRIFT FUNDS", "WELFARE COLLECTIONS"}
 
         if "Deposits" in wb.sheetnames:
@@ -6133,6 +6169,14 @@ def upload_excel(request):
                 type_of_loan = clean(data.get("type_of_loan")).upper()
                 balance      = num(data.get("balance"))
                 interest     = num(data.get("interest"))
+
+                # Breakdown fields (optional columns in Excel)
+                cash        = num(data.get("cash"))
+                online      = num(data.get("online"))
+                bank1       = num(data.get("bank1"))
+                bank2       = num(data.get("bank2"))
+                adj         = num(data.get("adj"))
+                opening_bal = num(data.get("opening_balance"))
 
                 if not name:
                     errors.append(f"Deposits row {r}: Name is required")
@@ -6164,7 +6208,7 @@ def upload_excel(request):
                         "amount":           balance,
                         "opening_balance":  balance,
                         "interest":         interest,
-                        "source":           "-",        # overwritten below
+                        "source":           "-",
                         "loan_status":      "Active",
                         "is_opening_entry": True,
                     }
@@ -6177,11 +6221,12 @@ def upload_excel(request):
                         loan    = Loan.objects.create(**payload)
                         created = True
 
-                    # ── Stamp unified source: opening_interest + timeline ─────
-                    # Identical structure for all deposit types (Fixed, Thrift, Welfare).
-                    # For accumulative types, new deposits appended to timeline later
-                    # via append_timeline_entry() in submit_new_table.
-                    loan.source = build_opening_source(balance, interest)
+                    # ── Stamp unified source with full breakdown ──────────────
+                    loan.source = build_opening_source(
+                        balance, interest,
+                        cash=cash, online=online, bank1=bank1,
+                        bank2=bank2, adj=adj, opening_balance=opening_bal
+                    )
                     loan.save(update_fields=["source"])
                     # ─────────────────────────────────────────────────────────
 
@@ -6192,10 +6237,6 @@ def upload_excel(request):
                     errors.append(f"Deposits row {r}: {e}")
 
         # ===================== OTHERS =====================
-        # Columns : transaction_type | gen_no | name | code | type_of_loan | cash | bank1 | bank2
-        # Rules   :
-        #   - name is mandatory
-        #   - transaction_type must be RECEIPT or PAYMENT
         if "Others" in wb.sheetnames:
             ws      = wb["Others"]
             headers = parse_headers(ws)
